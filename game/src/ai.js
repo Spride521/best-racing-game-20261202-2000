@@ -20,40 +20,50 @@ export function driveAI(car, race, dt) {
   // Aim point: ahead on the line, further ahead the faster we go.
   const look = RACE.aiLookaheadBase + speed * RACE.aiLookaheadSpeed;
   const aim = track.pointAt(car.s + look);
-  // Dodge: if a car is close ahead, shift the aim point sideways; if it is
-  // right on the bumper, lift off instead of ramming through it.
+  // Dodge: the nearest car close ahead decides the shift; if it is right
+  // on the bumper, lift off instead of ramming through it.
   let dodge = 0;
   let blocked = false;
+  let bestAhead = Infinity;
   for (const other of race.cars) {
     if (other === car || other.finished) continue;
     const dx = other.x - car.x;
     const dy = other.y - car.y;
     const ahead = dx * Math.cos(car.angle) + dy * Math.sin(car.angle);
     const side = dx * -Math.sin(car.angle) + dy * Math.cos(car.angle);
-    if (ahead > 0 && ahead < 110 && Math.abs(side) < 52) {
+    if (ahead > 0 && ahead < 110 && Math.abs(side) < 52 && ahead < bestAhead) {
+      bestAhead = ahead;
       dodge = side > 0 ? -58 : 58;
-      if (ahead < 55) blocked = true;
-      break;
+      blocked = ahead < 55;
     }
   }
+  // The aim point stays inside a usable lane: line offset plus dodge can
+  // never push the car past the asphalt (half-width 95 px).
   const nx = -Math.sin(aim.angle);
   const ny = Math.cos(aim.angle);
-  const tx = aim.x + nx * (car.lineOffset + dodge);
-  const ty = aim.y + ny * (car.lineOffset + dodge);
+  const lat = clamp(car.lineOffset + dodge, -78, 78);
+  const tx = aim.x + nx * lat;
+  const ty = aim.y + ny * lat;
   const wantAngle = Math.atan2(ty - car.y, tx - car.x);
   const diff = angleDiff(car.angle, wantAngle);
   const steer = clamp(diff * 2.4, -1, 1);
   car.ai.steerSmooth += (steer - car.ai.steerSmooth) * Math.min(1, dt * 10);
 
-  // Corner speed: how much heading change the next stretch demands.
-  const corner = track.cornerAhead(car.s, 260);
+  // Corner speed: peak heading change ahead — an S-bend's opposing turns
+  // cannot cancel, and the distance to the bend decides brake vs lift.
+  const bend = track.bendAhead(car.s, 260);
+  const corner = bend.turn;
   const cornerSpeed = 640 - Math.min(corner * 620, 380);
   let throttle = 1;
   let brake = 0;
   if (blocked) throttle = 0.35;
   if (fwdSpeed > cornerSpeed && corner > 0.25) {
-    throttle = 0;
-    brake = clamp((fwdSpeed - cornerSpeed) / 220, 0.25, 1);
+    if (bend.dist > 180) {
+      throttle = 0.35; // bend is still a way off: lift, don't brake yet
+    } else {
+      throttle = 0;
+      brake = clamp((fwdSpeed - cornerSpeed) / 220, 0.25, 1);
+    }
   }
   // Hairpins deserve the handbrake now and then: rotate, don't crawl.
   const handbrake = corner > 0.85 && fwdSpeed > 300 && Math.abs(diff) > 0.55;
@@ -65,12 +75,12 @@ export function driveAI(car, race, dt) {
     car.topScale = clamp(1 + (gap / RACE.rubberBandRange) * RACE.rubberBand, 1 - RACE.rubberBand, 1 + RACE.rubberBand);
   }
 
-  // Nitro on a straight, when there is one to spend.
+  // Nitro on a straight, when there is one to spend. This only asks: the
+  // race spends the charge through the same useNitro as the player, so an
+  // active pad or nitro can never be wasted or stacked by the AI.
   let boost = false;
-  if (car.nitro > 0 && corner < 0.12 && fwdSpeed > 320) {
+  if (car.nitro > 0 && car.nitroTimer <= 0 && car.boostTimer <= 0 && corner < 0.12 && fwdSpeed > 320) {
     boost = true;
-    car.nitro -= 1;
-    car.nitroTimer = 1.3;
   }
   return { throttle, brake, steer: car.ai.steerSmooth, handbrake, boost };
 }

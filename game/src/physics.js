@@ -34,6 +34,13 @@ export function makeCar(def, pose) {
     speedKmh: 0,
     wrongWayTimer: 0,
     lineOffset: 0,
+    brakeTimer: 0, // brake held near a stop: reverse only after a beat
+    padId: -1, // boost pad the car is standing on (-1 = none)
+    // Checkpoint state for lap validation (see advanceGates in game.js).
+    nextGate: 0, // next checkpoint gate to cross in order (0 = finish line)
+    started: false, // crossed the finish line forward to start the race
+    lineCrossed: false, // a valid lap-completing crossing happened this step
+    crossTime: null, // race time of that crossing, interpolated in the step
     ai: { steerSmooth: 0, think: 0 },
   };
 }
@@ -69,14 +76,36 @@ export function stepCar(car, input, dt, track, events) {
     * (car.nitroTimer > 0 ? P.nitroTop : 1)
     * (car.topScale || 1);
 
-  // Engine, brake, reverse.
+  // Engine, brake, reverse. Braking to a stop and engaging reverse are
+  // different things: the car holds at a standstill until the brake has
+  // been held a beat, and braking while reversing slows the reverse.
   if (input.throttle > 0 && fwdSpeed < topSpeed) {
     const boost = car.boostTimer > 0 || car.nitroTimer > 0 ? P.boostAccel : P.accel;
     fwdSpeed += boost * input.throttle * dt * (car.offTrack ? 0.55 : 1);
   }
   if (input.brake > 0) {
-    if (fwdSpeed > 8) fwdSpeed -= P.brake * input.brake * dt;
-    else fwdSpeed -= P.reverseAccel * input.brake * dt; // reverse
+    if (fwdSpeed > 8) {
+      fwdSpeed -= P.brake * input.brake * dt;
+      car.brakeTimer = 0;
+    } else if (fwdSpeed < -1) {
+      if (car.brakeTimer > 0.3) {
+        // Reverse was engaged by holding the brake (the timer survived
+        // the stop): keep reversing. The old code reset the timer here
+        // unconditionally, so the reverse the hold had just engaged was
+        // cancelled on the very next substep and the car never reversed.
+        fwdSpeed -= P.reverseAccel * input.brake * dt;
+      } else {
+        // Braking while already reversing slows the reverse toward 0.
+        fwdSpeed = Math.min(0, fwdSpeed + P.brake * input.brake * dt);
+        car.brakeTimer = 0;
+      }
+    } else {
+      car.brakeTimer += dt;
+      if (car.brakeTimer > 0.3) fwdSpeed -= P.reverseAccel * input.brake * dt;
+      else if (fwdSpeed > 0) fwdSpeed = Math.max(0, fwdSpeed - P.brake * input.brake * dt);
+    }
+  } else {
+    car.brakeTimer = 0;
   }
   if (fwdSpeed < -P.reverseTop) fwdSpeed = -P.reverseTop;
   if (fwdSpeed > topSpeed) fwdSpeed = Math.max(topSpeed, fwdSpeed - 500 * dt);
@@ -91,6 +120,8 @@ export function stepCar(car, input, dt, track, events) {
     fwdSpeed *= Math.exp(-P.offTrackDrag * dt);
     latSpeed *= Math.exp(-P.offTrackDrag * dt);
   }
+  // Rolling resistance: lifting off the throttle actually slows the car.
+  fwdSpeed *= Math.exp(-P.rollDrag * dt);
 
   // Recompose and integrate.
   car.vx = fx * fwdSpeed + -fy * latSpeed;
@@ -127,15 +158,20 @@ export function stepCar(car, input, dt, track, events) {
     }
   }
 
-  // Boost pads: on the asphalt, inside the pad's arc-length window.
-  for (const pad of track.pads) {
+  // Boost pads: the trigger matches the painted chevrons, and a pad only
+  // fires on a fresh entry — sitting on one cannot retrigger it.
+  let onPad = -1;
+  for (let i = 0; i < track.pads.length; i++) {
+    const pad = track.pads[i];
     const s = near2.s;
     const inPad = (s >= pad.s0 && s <= pad.s1) || (s + track.length >= pad.s0 && s + track.length <= pad.s1);
-    if (inPad && Math.abs(near2.lateral) < TRACK_HALF(track) * 0.85 && car.boostTimer <= 0) {
-      car.boostTimer = P.boostSeconds;
-      events.push({ type: 'boost', car });
-    }
+    if (inPad && Math.abs(near2.lateral) < pad.halfLat) { onPad = i; break; }
   }
+  if (onPad >= 0 && car.padId !== onPad && car.boostTimer <= 0) {
+    car.boostTimer = P.boostSeconds;
+    events.push({ type: 'boost', car });
+  }
+  car.padId = onPad;
   return near2;
 }
 
@@ -144,17 +180,21 @@ function TRACK_HALF(track) {
 }
 
 // Progress along the track: unwrapped distance. `near` is the fresh query
-// from stepCar. Jumps are refused — a car that cuts the infield earns no
-// progress until it rejoins near where it left.
+// from stepCar. A projection jump bigger than one step can cover is clamped,
+// never dropped: dropping it while still assigning the new projection left
+// `u` permanently offset from `s`, and freezing `s` instead would strand
+// the car until it drove back to where it left. Lap timing no longer trusts
+// `u` alone — the checkpoint gates in game.js validate every lap.
 export function advanceProgress(car, near, track, dt) {
   let ds = near.s - car.s;
   const half = track.length / 2;
   if (ds > half) ds -= track.length;
   if (ds < -half) ds += track.length;
   // A car cannot cover more than this in one step; anything bigger is a
-  // projection jump, not driving.
+  // projection jump, not driving — count at most this much of it.
   const maxStep = 60;
-  if (Math.abs(ds) > maxStep) ds = 0;
+  if (ds > maxStep) ds = maxStep;
+  if (ds < -maxStep) ds = -maxStep;
   const prevU = car.u;
   car.u += ds;
   car.s = near.s;
@@ -166,13 +206,16 @@ export function advanceProgress(car, near, track, dt) {
 }
 
 // Pairwise car collisions: circles that shove each other apart and trade a
-// little speed, so door-to-door racing costs both drivers.
+// little speed, so door-to-door racing costs both drivers. Finished cars
+// are out of the race: they neither hit nor get hit, so a finisher parked
+// past the line can never block a rival still racing to it.
 export function collideCars(cars, events) {
   const r = PHYSICS.carRadius;
   for (let i = 0; i < cars.length; i++) {
     for (let j = i + 1; j < cars.length; j++) {
       const a = cars[i];
       const b = cars[j];
+      if (a.finished || b.finished) continue;
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const d2 = dx * dx + dy * dy;

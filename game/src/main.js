@@ -4,7 +4,7 @@
 // ?handicap=0.6 scales its top speed, ?seed=N fixes the random draws.
 import { Race, STATES } from './game.js';
 import { Input } from './input.js';
-import { VIEW } from './config.js';
+import { VIEW, makeRng } from './config.js';
 
 const params = new URLSearchParams(location.search);
 const canvas = document.getElementById('game');
@@ -55,6 +55,7 @@ function renderResults() {
 }
 
 function startRace() {
+  resultsShown = false;
   race.start();
   show(titleEl, false);
   show(resultsEl, false);
@@ -83,8 +84,14 @@ document.getElementById('mute-btn').addEventListener('click', () => {
 const SHOT_STEPS = { start: 0, play: 60 * 9, boost: 60 * 6, end: 0 };
 
 function setupShot(shot) {
+  // Fixed scene clock and seeded visual randomness: the same URL always
+  // renders the same frame.
+  race.renderer.sceneTime = 0;
+  race.renderer.sceneRng = makeRng(12345);
   if (shot === 'start') {
     race.state = STATES.TITLE;
+    show(titleEl, true);
+    show(resultsEl, false);
     return;
   }
   if (shot === 'end') {
@@ -134,19 +141,48 @@ function setupShot(shot) {
     race.player.u = pad.at - 30;
     race.player.s = pad.at - 30;
     race.player.prevIndex = p.index;
+    race.player.started = true;
+    race.player.nextGate = 2;
     race.player.boostTimer = 0.7;
   }
   const dt = 1 / 60;
   for (let i = 0; i < steps; i++) race.update(dt, input);
+  if (shot === 'boost') {
+    // Re-apply the boost at freeze time: the 0.7 s set before the setup
+    // run expired long ago, so the frozen frame must show an active boost.
+    // The player's earned progress is kept: rewinding u to the pad would
+    // drop it to last place in the frozen frame.
+    const keepU = race.player.u;
+    const pad = race.track.pads[0];
+    const p = race.track.pointAt(pad.at - 10);
+    race.player.x = p.x;
+    race.player.y = p.y;
+    race.player.angle = p.angle;
+    race.player.vx = Math.cos(p.angle) * 700;
+    race.player.vy = Math.sin(p.angle) * 700;
+    race.player.u = Math.max(keepU, pad.at - 10);
+    race.player.s = pad.at - 10;
+    race.player.prevIndex = p.index;
+    race.player.started = true;
+    race.player.nextGate = 2;
+    race.player.boostTimer = 0.7;
+    race.player.nitroTimer = 0;
+    for (let i = 0; i < 3; i++) race.update(dt, input);
+  }
   race.state = STATES.RACING;
 }
 
 // ---- main loop ---------------------------------------------------------------
+// Fixed simulation step with bounded catch-up: the race clock and the
+// physics run at 60 Hz whatever the frame rate does, so a slow machine
+// cannot slow the race down (and a burst of catch-up steps is capped).
+const STEP = 1 / 60;
 let last = performance.now();
+let acc = 0;
 let resultsShown = false;
 
 function frame(now) {
-  const dt = Math.min((now - last) / 1000, 1 / 20);
+  const elapsed = Math.min((now - last) / 1000, 0.25);
   last = now;
   if (input.hit('Enter') && (race.state === STATES.TITLE || race.results)) startRace();
   if (input.hit('KeyR') && race.state !== STATES.TITLE) startRace();
@@ -158,7 +194,20 @@ function frame(now) {
     race.sound.setMuted(!race.sound.muted);
     toast(race.sound.muted ? 'Sound off' : 'Sound on');
   }
-  race.update(dt, input);
+  if (!race.paused) {
+    acc += elapsed;
+    let steps = 0;
+    while (acc >= STEP && steps < 5) {
+      race.update(STEP, input);
+      acc -= STEP;
+      steps++;
+    }
+    if (steps === 5) acc = 0; // drop the backlog rather than spiral
+  } else {
+    // Pausing returns before the sound update, so fade the engine and
+    // skid here; the next racing frame restores them.
+    race.sound.update(0, 0, false, false);
+  }
   race.draw();
   input.endFrame();
   if (race.results && !resultsShown) {
@@ -166,7 +215,6 @@ function frame(now) {
     renderResults();
     show(resultsEl, true);
   }
-  if (race.results) resultsShown = true;
   requestAnimationFrame(frame);
 }
 

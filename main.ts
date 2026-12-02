@@ -3,19 +3,29 @@
 // writes /output/dossier.json with the vendored make.fun library, the
 // summary the judge reads. Outside the grader, MAKEFUN_OUTPUT_DIR stands
 // in for /output:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+//
+// The output is built in a fresh staging directory and validated first;
+// only then does it replace the previous submission. Rebuilding into the
+// old output used to merge into it, so a deleted source file survived in
+// the submission — and a failed dossier build left the old dossier.json
+// standing. Neither can happen now: a failed build leaves /output
+// untouched, and a successful one replaces its contents wholesale (the
+// /output directory itself is never removed, only emptied and refilled).
+import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const staging = `${out}.staging`;
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
+rmSync(staging, { recursive: true, force: true });
+mkdirSync(staging, { recursive: true });
+cpSync(join(here, 'game'), join(staging, 'game'), { recursive: true });
+mkdirSync(join(staging, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+  cpSync(join(here, 'screenshots'), join(staging, 'screenshots'), { recursive: true });
 }
 
 // The scorer's own caps: game/ at most 993 entries and 48 MiB, index.html at
@@ -28,11 +38,23 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 
+let dossier;
 try {
-  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-  console.log(`dossier written: ${join(out, 'dossier.json')}`);
+  dossier = buildDossier(staging, caps);
 } catch (err) {
+  rmSync(staging, { recursive: true, force: true });
   if (!(err instanceof DossierError)) throw err;
   console.error(`main.ts: no dossier.json written: ${err.message}`);
   process.exitCode = 1;
+}
+
+if (dossier !== undefined) {
+  writeFileSync(join(staging, 'dossier.json'), dossier);
+  // Swap the fresh output in: empty /output, then move the staged files
+  // over, so nothing stale survives from an earlier submission.
+  mkdirSync(out, { recursive: true });
+  for (const name of readdirSync(out)) rmSync(join(out, name), { recursive: true, force: true });
+  for (const name of readdirSync(staging)) renameSync(join(staging, name), join(out, name));
+  rmSync(staging, { recursive: true, force: true });
+  console.log(`dossier written: ${join(out, 'dossier.json')}`);
 }

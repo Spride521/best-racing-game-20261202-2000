@@ -57,10 +57,12 @@ export class Track {
       while (d < -Math.PI) d += Math.PI * 2;
       this.curve[i] = Math.abs(d) / (this.cum[Math.min(i + 3, this.count)] - this.cum[Math.max(i - 2, 0)] + 1);
     }
-    // Boost pads and nitro spots as arc-length intervals.
+    // Boost pads and nitro spots as arc-length intervals. The pad trigger
+    // matches the painted chevrons: +-60 px along the road, +-58 px across.
     this.pads = TRACK.boostPads.map((p) => ({
-      s0: p.at * this.length - 70,
-      s1: p.at * this.length + 70,
+      s0: p.at * this.length - 60,
+      s1: p.at * this.length + 60,
+      halfLat: 58,
       at: p.at * this.length,
     }));
     this.nitroSpots = TRACK.nitroSpots.map((p) => ({
@@ -100,49 +102,76 @@ export class Track {
   }
 
   // Sharpness of the road ahead of s, over the next `ahead` px: the biggest
-  // heading change the driver must make. AI brakes on this.
+  // heading change the driver must make. Peak cumulative change, so an
+  // S-bend's opposing turns cannot cancel each other out.
   cornerAhead(s, ahead) {
-    const i0 = this.indexAt(s);
-    const i1 = this.indexAt(s + ahead);
-    let d = this.heading[i1] - this.heading[i0];
-    while (d > Math.PI) d -= Math.PI * 2;
-    while (d < -Math.PI) d += Math.PI * 2;
-    return Math.abs(d);
+    return this.bendAhead(s, ahead).turn;
   }
 
-  // Closest sample to (x, y), searching a window around `hint` so a car's
-  // projection never jumps across the infield when it cuts a corner.
+  // Peak heading change ahead of s, plus the distance to where the road
+  // first bends hard (heading change over 0.3 rad), or Infinity.
+  bendAhead(s, ahead) {
+    const i0 = this.indexAt(s);
+    const h0 = this.heading[i0];
+    let peak = 0;
+    let dist = Infinity;
+    let d = 0;
+    let i = i0;
+    while (d < ahead) {
+      const j = (i + 1) % this.count;
+      d += this.cum[i + 1] - this.cum[i];
+      let c = this.heading[j] - h0;
+      while (c > Math.PI) c -= Math.PI * 2;
+      while (c < -Math.PI) c += Math.PI * 2;
+      if (Math.abs(c) > peak) peak = Math.abs(c);
+      if (dist === Infinity && Math.abs(c) > 0.3) dist = d;
+      i = j;
+    }
+    return { turn: peak, dist };
+  }
+
+  // Arc-length of checkpoint gate k (0 = the start/finish line).
+  gateS(k) {
+    return k * this.gateSpacing;
+  }
+
+  // Closest point on the road to (x, y), searching the segments in a window
+  // around `hint` so a car's projection never jumps across the infield when
+  // it cuts a corner. Segments, not vertices: a point whose closest spot
+  // lies on the incoming segment no longer snaps to the vertex and jumps.
   nearest(x, y, hint) {
     const span = 56;
     let best = -1;
     let bestD = Infinity;
+    let bestT = 0;
+    let bestPx = 0;
+    let bestPy = 0;
     const start = hint == null ? 0 : hint - span;
     const total = hint == null ? this.count : span * 2 + 1;
     for (let k = 0; k < total; k++) {
       const i = ((start + k) % this.count + this.count) % this.count;
       const p = this.samples[i];
-      const dx = p.x - x;
-      const dy = p.y - y;
+      const q = this.samples[(i + 1) % this.count];
+      const vx = q.x - p.x;
+      const vy = q.y - p.y;
+      const len2 = vx * vx + vy * vy || 1;
+      const t = clamp(((x - p.x) * vx + (y - p.y) * vy) / len2, 0, 1);
+      const px = p.x + vx * t;
+      const py = p.y + vy * t;
+      const dx = x - px;
+      const dy = y - py;
       const d = dx * dx + dy * dy;
-      if (d < bestD) { bestD = d; best = i; }
+      if (d < bestD) { bestD = d; best = i; bestT = t; bestPx = px; bestPy = py; }
     }
-    const p = this.samples[best];
-    const q = this.samples[(best + 1) % this.count];
-    // Refine along the segment for a smooth arc-length.
-    const vx = q.x - p.x;
-    const vy = q.y - p.y;
-    const len2 = vx * vx + vy * vy || 1;
-    const t = clamp(((x - p.x) * vx + (y - p.y) * vy) / len2, 0, 1);
-    const px = p.x + vx * t;
-    const py = p.y + vy * t;
+    const segLen = this.cum[best + 1] - this.cum[best];
     return {
       index: best,
-      s: this.cum[best] + Math.hypot(px - p.x, py - p.y),
-      dist: Math.hypot(x - px, y - py),
+      s: this.cum[best] + segLen * bestT,
+      dist: Math.sqrt(bestD),
       // Signed lateral offset: positive = left of the direction of travel.
-      lateral: (x - px) * -Math.sin(this.heading[best]) + (y - py) * Math.cos(this.heading[best]),
-      nx: px,
-      ny: py,
+      lateral: (x - bestPx) * -Math.sin(this.heading[best]) + (y - bestPy) * Math.cos(this.heading[best]),
+      nx: bestPx,
+      ny: bestPy,
     };
   }
 

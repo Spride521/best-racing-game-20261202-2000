@@ -15,6 +15,10 @@ export class Renderer {
     this.ctx = canvas.getContext('2d');
     this.track = track;
     this.rng = rng;
+    // Fixed scene clock / seeded visual randomness for the deterministic
+    // screenshot scenes: null in live play (wall clock, Math.random).
+    this.sceneTime = null;
+    this.sceneRng = null;
     this.trackLayer = this.paintTrackLayer();
     this.skidCanvas = document.createElement('canvas');
     this.skidCanvas.width = 3600;
@@ -223,8 +227,10 @@ export class Renderer {
     this.cam.x = clamp(this.cam.x, halfW, 3600 - halfW);
     this.cam.y = clamp(this.cam.y, halfH, 2500 - halfH);
     this.cam.shake = Math.max(0, this.cam.shake - 0.05);
-    const shX = (Math.random() - 0.5) * this.cam.shake * 14;
-    const shY = (Math.random() - 0.5) * this.cam.shake * 14;
+    const rnd = this.sceneRng ? this.sceneRng() : Math.random();
+    const rnd2 = this.sceneRng ? this.sceneRng() : Math.random();
+    const shX = (rnd - 0.5) * this.cam.shake * 14;
+    const shY = (rnd2 - 0.5) * this.cam.shake * 14;
 
     ctx.fillStyle = '#1d2b1a';
     ctx.fillRect(0, 0, W, H);
@@ -243,7 +249,7 @@ export class Renderer {
 
     this.drawHUD(state);
     this.drawMinimap(state);
-    if (race.countdown > 0) this.drawCountdown(race);
+    if (state.countdown > 0) this.drawCountdown(state.countdown);
     if (race.message) this.drawMessage(race.message);
   }
 
@@ -258,7 +264,8 @@ export class Renderer {
       const ny = Math.cos(p.angle);
       const x = p.x + nx * spot.side * this.track.halfWidth;
       const y = p.y + ny * spot.side * this.track.halfWidth;
-      const pulse = 1 + Math.sin(performance.now() / 240 + i * 2) * 0.12;
+      const now = this.sceneTime ?? performance.now();
+      const pulse = 1 + Math.sin(now / 240 + i * 2) * 0.12;
       ctx.save();
       ctx.translate(x, y);
       ctx.scale(pulse, pulse);
@@ -299,7 +306,7 @@ export class Renderer {
     ctx.rotate(car.angle);
     // Boost flame.
     if (car.boostTimer > 0 || car.nitroTimer > 0) {
-      const fl = 18 + Math.random() * 16;
+      const fl = 18 + (this.sceneRng ? this.sceneRng() : Math.random()) * 16;
       ctx.fillStyle = '#ff9d00';
       ctx.beginPath();
       ctx.moveTo(-24, -8);
@@ -426,7 +433,10 @@ export class Renderer {
     ctx.fill();
     ctx.fillStyle = '#ffffff';
     ctx.font = 'bold 24px Arial';
-    ctx.fillText(race.formatTime(race.raceTime), W / 2, 42);
+    // Once the player has finished, the clock stops at their finish time
+    // instead of running on through the rivals' grace period.
+    const shownTime = player.finished && player.finishTime != null ? player.finishTime : race.raceTime;
+    ctx.fillText(race.formatTime(shownTime), W / 2, 42);
     ctx.font = '13px Arial';
     ctx.fillStyle = '#c9d4c9';
     const last = race.lapTimes.length ? `LAST ${race.formatTime(race.lapTimes[race.lapTimes.length - 1])}` : 'LAST --:--.---';
@@ -481,10 +491,10 @@ export class Renderer {
     ctx.restore();
   }
 
-  drawCountdown(race) {
+  drawCountdown(countdown) {
     const { ctx } = this;
     const W = VIEW.width;
-    const lit = 3 - Math.floor(race.countdown);
+    const lit = 3 - Math.floor(countdown);
     ctx.save();
     ctx.translate(W / 2, 250);
     for (let i = 0; i < 3; i++) {

@@ -30,6 +30,7 @@ export const PHYSICS = {
   grip: 8.5, // lateral velocity damping (1/s); lower = more slide
   handbrakeGrip: 2.1,
   offTrackDrag: 1.9, // extra damping off the asphalt (1/s)
+  rollDrag: 0.22, // rolling resistance on any surface (1/s): lifting off slows the car
   offTrackTop: 0.55, // top-speed factor on grass
   boostTop: 1.45, // top-speed factor while boosted
   boostAccel: 900,

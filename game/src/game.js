@@ -42,6 +42,9 @@ export class Race {
       const pose = this.track.gridPose(i);
       const car = makeCar(def, pose);
       if (car.isPlayer) car.topScale = this.handicap;
+      // Search hint from the grid pose, so the first road query starts on
+      // the right stretch of track instead of at sample 0.
+      car.prevIndex = this.track.indexAt(pose.s);
       return car;
     });
     this.player = this.cars.find((c) => c.isPlayer);
@@ -125,33 +128,49 @@ export class Race {
     }
 
     // RACING or FINISHED (rivals still running to the line).
+    // Two physics substeps per update: at top speed a car moves ~25 px a
+    // step, and two cars closing head-on could pass through each other
+    // between contact checks; a substep halves that closing distance.
     this.raceTime += dt;
     const events = [];
-    for (const car of this.cars) {
-      if (car.finished) continue;
-      let drive;
-      if (car.isPlayer) {
-        if (this.state === STATES.FINISHED || this.autoplay) {
-          drive = driveAI(car, this, dt);
-        } else {
-          drive = input.drive();
-          if (input.hit('Space') || drive.boost) this.useNitro(car);
+    const subDt = dt / 2;
+    let playerFinishedStep = false;
+    for (let sub = 0; sub < 2; sub++) {
+      const stepT0 = this.raceTime - dt + sub * subDt;
+      for (const car of this.cars) {
+        if (car.finished) {
+          this.coastCar(car, subDt);
+          continue;
         }
-      } else {
-        drive = driveAI(car, this, dt);
+        let drive;
+        if (car.isPlayer) {
+          if (this.state === STATES.FINISHED || this.autoplay) {
+            drive = driveAI(car, this, subDt);
+            if (drive.boost) this.useNitro(car);
+          } else {
+            drive = input.drive();
+            // Nitro spends one charge per Space press, not per held frame.
+            if (input.hit('Space')) this.useNitro(car);
+          }
+        } else {
+          drive = driveAI(car, this, subDt);
+          if (drive.boost) this.useNitro(car);
+        }
+        const prevS = car.s;
+        const near = stepCar(car, drive, subDt, this.track, events);
+        advanceProgress(car, near, this.track, subDt);
+        this.advanceGates(car, prevS, stepT0, subDt);
+        if (this.checkLap(car)) playerFinishedStep = true;
+        this.checkNitro(car);
+        if (car.drifting) {
+          this.renderer.addSkid(car);
+          this.spawnSmoke(car, 1);
+        }
+        if (car.offTrack && Math.hypot(car.vx, car.vy) > 200) this.spawnDust(car, 1);
+        if (car.boostTimer > 0 || car.nitroTimer > 0) this.spawnFlame(car, 1);
       }
-      const near = stepCar(car, drive, dt, this.track, events);
-      advanceProgress(car, near, this.track, dt);
-      this.checkLap(car);
-      this.checkNitro(car);
-      if (car.drifting) {
-        this.renderer.addSkid(car);
-        this.spawnSmoke(car, 1);
-      }
-      if (car.offTrack && Math.hypot(car.vx, car.vy) > 200) this.spawnDust(car, 1);
-      if (car.boostTimer > 0 || car.nitroTimer > 0) this.spawnFlame(car, 1);
+      collideCars(this.cars, events);
     }
-    collideCars(this.cars, events);
     this.handleEvents(events);
     this.renderer.fadeSkids(dt);
     this.updateParticles(dt);
@@ -164,6 +183,14 @@ export class Race {
       p.drifting,
       this.state === STATES.RACING,
     );
+
+    // Announce the player's finish only after every car in the step has
+    // been checked, so a rival crossing in the same step is ranked on its
+    // interpolated crossing time, not on roster order.
+    if (playerFinishedStep) {
+      const pos = this.positionOf(this.player);
+      this.showMessage(pos === 1 ? 'YOU WIN!' : `P${pos} — FINISH`, 3);
+    }
 
     // After the player finishes, rivals get a grace period, then results.
     if (this.state === STATES.FINISHED) {
@@ -183,35 +210,117 @@ export class Race {
     }
   }
 
-  checkLap(car) {
-    const lapLen = this.track.length;
-    const lap = Math.floor(car.u / lapLen) + 1;
-    if (lap > car.lap) {
-      const lapTime = this.raceTime - car.lapStart;
-      car.lapStart = this.raceTime;
-      car.lap = lap;
-      if (car.isPlayer) {
-        this.lapTimes.push(lapTime);
-        if (!this.bestLap || lapTime < this.bestLap) this.bestLap = lapTime;
-        if (lap === RACE.laps) this.showMessage('FINAL LAP', 2.4);
-        else if (lap <= RACE.laps) this.showMessage(`LAP ${lap}`, 1.4);
+  // A finished car coasts on, bleeding speed, instead of parking on the
+  // racing line: it stays out of the way without freezing mid-track.
+  coastCar(car, dt) {
+    car.x += car.vx * dt;
+    car.y += car.vy * dt;
+    const d = Math.exp(-0.9 * dt);
+    car.vx *= d;
+    car.vy *= d;
+    if (car.boostTimer > 0) car.boostTimer -= dt;
+    if (car.nitroTimer > 0) car.nitroTimer -= dt;
+  }
+
+  // Checkpoint gates: a lap only counts when the car crosses the gates in
+  // order (1..7) and then the finish line forward. `u` alone cannot prove
+  // that — a projection jump or a cut across the infield can move it. The
+  // gates are TRACK.gates checkpoints, evenly spaced around the loop.
+  advanceGates(car, prevS, stepT0, dt) {
+    const track = this.track;
+    const len = track.length;
+    let m = car.s - prevS;
+    if (m > len / 2) m -= len;
+    if (m < -len / 2) m += len;
+    if (m === 0) return;
+    const base = prevS;
+    // At most one gate per substep: gates sit ~1100 px apart, a substep
+    // moves under 30 px.
+    for (let k = 0; k < TRACK.gates; k++) {
+      let g = track.gateS(k);
+      // Normalize to the copy of the loop nearest `base`: the old
+      // [base, base+len) form pushed a gate just below base up by a full
+      // lap, so a backward crossing could never match the backward check
+      // and reversing could not un-do a gate.
+      while (g - base > len / 2) g -= len;
+      while (g - base <= -len / 2) g += len;
+      let crossed = 0;
+      if (m > 0 && g > base && g <= base + m) crossed = 1;
+      else if (m < 0 && g < base && g >= base + m) crossed = -1;
+      if (!crossed) continue;
+      const frac = (g - base) / m; // fraction of the substep at the crossing
+      if (crossed > 0) this.onGateForward(car, k, stepT0 + frac * dt);
+      else this.onGateBackward(car, k);
+      return;
+    }
+  }
+
+  onGateForward(car, k, crossTime) {
+    if (k === 0) {
+      if (!car.started) {
+        // First time over the line: the race starts, no lap yet.
+        car.started = true;
+        car.nextGate = 1;
+        return;
       }
-      if (lap > RACE.laps && !car.finished) {
-        car.finished = true;
-        car.finishTime = this.raceTime;
-        if (car.isPlayer) {
-          this.state = STATES.FINISHED;
-          this.finishGrace = 0;
-          this.sound.fanfare();
-          this.showMessage(this.positionOf(car) === 1 ? 'YOU WIN!' : `P${this.positionOf(car)} — FINISH`, 3);
-        }
+      if (car.nextGate !== 0) return; // cut the course: no lap
+      car.nextGate = 1;
+      car.lineCrossed = true;
+      car.crossTime = crossTime;
+      return;
+    }
+    if (k === car.nextGate) {
+      car.nextGate = k === TRACK.gates - 1 ? 0 : k + 1;
+    }
+  }
+
+  onGateBackward(car, k) {
+    // Reversing back over a gate un-does that checkpoint.
+    if (k === 0) {
+      if (car.started && car.nextGate === 1) {
+        car.started = false;
+        car.nextGate = 0;
+      }
+      return;
+    }
+    if (car.nextGate === k + 1 || (k === TRACK.gates - 1 && car.nextGate === 0)) {
+      car.nextGate = k;
+    }
+  }
+
+  // Consumes a valid lap-completing crossing (set by advanceGates). Returns
+  // true when the player finished on this step. Lap and finish times use
+  // the interpolated crossing time, so two cars finishing in one step are
+  // ordered by when they actually crossed, not by roster order.
+  checkLap(car) {
+    if (!car.lineCrossed) return false;
+    car.lineCrossed = false;
+    const crossTime = car.crossTime ?? this.raceTime;
+    const lapTime = crossTime - car.lapStart;
+    car.lapStart = crossTime;
+    car.lap += 1;
+    if (car.isPlayer) {
+      this.lapTimes.push(lapTime);
+      if (!this.bestLap || lapTime < this.bestLap) this.bestLap = lapTime;
+      if (car.lap === RACE.laps) this.showMessage('FINAL LAP', 2.4);
+      else if (car.lap <= RACE.laps) this.showMessage(`LAP ${car.lap}`, 1.4);
+    }
+    if (car.lap > RACE.laps && !car.finished) {
+      car.finished = true;
+      car.finishTime = crossTime;
+      if (car.isPlayer) {
+        this.state = STATES.FINISHED;
+        this.finishGrace = 0;
+        this.sound.fanfare();
+        return true;
       }
     }
     // Nitro spots come back every lap.
-    if (car.isPlayer && lap > this.nitroLap) {
-      this.nitroLap = lap;
+    if (car.isPlayer && car.lap > this.nitroLap) {
+      this.nitroLap = car.lap;
       this.nitroActive = this.track.nitroSpots.map(() => true);
     }
+    return false;
   }
 
   checkNitro(car) {
