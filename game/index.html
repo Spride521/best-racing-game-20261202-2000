@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dustline GP — Top-Down Arcade Racing</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #10140f; overflow: hidden; }
+  body { font-family: Arial, Helvetica, sans-serif; color: #f5f2e8; }
+  #wrap { position: relative; width: 100vw; height: 100vh; display: flex; align-items: center; justify-content: center; }
+  canvas { width: min(100vw, 160vh); height: min(100vh, 62.5vw); display: block; background: #1d2b1a; }
+  .overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(8, 12, 8, 0.55); z-index: 5; }
+  .hidden { display: none !important; }
+  .panel { width: 620px; max-width: 92vw; background: #171d16; border: 3px solid #ffcf3d; border-radius: 18px; padding: 34px 40px; text-align: center; box-shadow: 0 18px 60px rgba(0,0,0,0.6); }
+  .flag { font-size: 15px; letter-spacing: 6px; color: #ffcf3d; font-weight: bold; }
+  h1 { font-size: 64px; line-height: 1; margin: 10px 0 4px; font-style: italic; letter-spacing: 1px; }
+  h1 span { color: #e63b2e; }
+  .tag { font-size: 16px; color: #c9d4c9; margin-bottom: 20px; }
+  .features { display: flex; gap: 10px; justify-content: center; margin-bottom: 22px; flex-wrap: wrap; }
+  .features span { background: #232c22; border: 1px solid #3a4a38; border-radius: 999px; padding: 6px 12px; font-size: 13px; }
+  .controls { font-size: 14px; line-height: 1.9; color: #dfe6df; background: #10160f; border-radius: 10px; padding: 12px; margin-bottom: 22px; text-align: left; }
+  .controls b { color: #ffcf3d; }
+  button { cursor: pointer; border: 0; border-radius: 999px; background: #e63b2e; color: #fff; font-size: 20px; font-weight: bold; padding: 14px 44px; letter-spacing: 1px; }
+  button:hover { background: #f05244; }
+  button.ghost { background: #2c362b; font-size: 15px; padding: 10px 26px; margin-top: 12px; }
+  #result-title { font-size: 52px; }
+  #result-time { font-size: 16px; color: #c9d4c9; margin: 8px 0 18px; }
+  .row { display: flex; align-items: center; gap: 10px; background: #10160f; border-radius: 8px; padding: 8px 14px; margin-bottom: 6px; font-size: 16px; text-align: left; }
+  .row.you { background: #3a2a12; border: 1px solid #ffcf3d; }
+  .row .pos { width: 44px; font-weight: bold; }
+  .row .chip { width: 16px; height: 16px; border-radius: 50%; display: inline-block; }
+  .row .nm { flex: 1; font-weight: bold; }
+  .row .tm { color: #c9d4c9; font-variant-numeric: tabular-nums; }
+  #result-laps { font-size: 13px; color: #9fb09f; margin-top: 12px; }
+  #toast { position: absolute; left: 50%; bottom: 26px; transform: translateX(-50%); background: rgba(12,16,12,0.85); color: #ffcf3d; font-weight: bold; padding: 10px 22px; border-radius: 999px; opacity: 0; transition: opacity 0.25s; z-index: 6; pointer-events: none; }
+  #toast.show { opacity: 1; }
+  .foot { margin-top: 16px; font-size: 12px; color: #7d8a7d; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1280" height="800"></canvas>
+
+  <div id="title" class="overlay hidden">
+    <div class="panel">
+      <div class="flag">🏁 DUSTLINE GRAND PRIX 🏁</div>
+      <h1>DUSTLINE <span>GP</span></h1>
+      <div class="tag">Five cars. Four laps. One dusty crown.</div>
+      <div class="features">
+        <span>4 laps</span><span>4 AI rivals</span><span>Boost pads</span><span>Nitro pickups</span><span>Drift &amp; skid marks</span><span>Live minimap</span>
+      </div>
+      <div class="controls">
+        <b>↑ / W</b> accelerate &nbsp;·&nbsp; <b>↓ / S</b> brake / reverse<br>
+        <b>← → / A D</b> steer &nbsp;·&nbsp; <b>Shift</b> handbrake drift<br>
+        <b>Space</b> spend nitro &nbsp;·&nbsp; <b>P</b> pause &nbsp;·&nbsp; <b>R</b> restart &nbsp;·&nbsp; <b>M</b> mute<br>
+        Hit the cyan boost pads. Grab the yellow <b>N</b> canisters. Brake early for the hairpin.
+      </div>
+      <button id="start-btn">START RACE</button><br>
+      <button id="mute-btn" class="ghost">SOUND: ON</button>
+      <div class="foot">An original game — no assets, no network. Sound is synthesized live.</div>
+    </div>
+  </div>
+
+  <div id="results" class="overlay hidden">
+    <div class="panel">
+      <h1 id="result-title">🏆 YOU WIN!</h1>
+      <div id="result-time"></div>
+      <div id="result-rows"></div>
+      <div id="result-laps"></div>
+      <button id="again-btn">RACE AGAIN</button>
+      <div class="foot">Press R any time to restart · Enter to race again</div>
+    </div>
+  </div>
+
+  <div id="paused" class="overlay hidden">
+    <div class="panel">
+      <h1>PAUSED</h1>
+      <div class="tag">Take a breath. The dust will wait.</div>
+      <button id="resume-btn">RESUME</button><br>
+      <button id="restart-btn" class="ghost">RESTART RACE</button>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+</div>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
